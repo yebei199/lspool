@@ -6,12 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
-## [Unreleased]
+## [v0.4.0] - 2026-12-19
+
+Forked from [lspmux](https://codeberg.org/p2502/lspmux) after v0.3.0.
 
 ### Added
 - `sync` subcommand to allow reload the server's file state from disk when it gets desynced by conflicting diffs from multiple clients
 
 ### Fixed
+- tell a client joining a running instance the last `experimental/serverStatus`, so it doesn't wait for rust-analyzer to finish loading again
+- accept `initialize` requests listing subfolders next to their root, separate workspace folders are refused instead of panicking
+- answer `initialize` with an error when no server can be started, instead of only closing the connection
 - support `InitializeParams.workspaceFolders` to be null properly, fixing issues with neovim
 - handle workspace root path comparison correctly on case-insensitive file systems
 - avoid throwing an error when receiving a pre-initialize notification from server (for example progress notification)
@@ -19,9 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - avoid dropping early server requests, like `workspace/configuration`, fixes hangup when starting deno
 
 ### Changed
+- renamed project from `lspmux` to `lspool`: the binary, the config directory, `LSPOOL_SERVER` and the `lspool` key in `initializationOptions`
 - reduced the number of dependencies and dependency features to improve compile times slightly
 - make `status` subcommand output less verbose by default
 - `pass_environment` config option now uses globbing and supports negative filters. this lets users pass all environment variables except some specific ones
+- `shell.nix`, `npins` and `.envrc` made way for a flake
 
 
 ## [v0.3.0] - 2025-10-12

@@ -1,3 +1,6 @@
+// This module is the output of `lspool status`.
+#![allow(clippy::print_stdout)]
+
 use std::env;
 
 use anyhow::{bail, Context, Result};
@@ -5,7 +8,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use tokio::io::BufReader;
 
 use crate::config::Config;
-use crate::lsp::ext::{self, LspMuxOptions, StatusResponse};
+use crate::lsp::ext::{self, LspoolOptions, StatusResponse};
 use crate::lsp::jsonrpc::{Message, Request, RequestId, Version};
 use crate::lsp::transport::{LspReader, LspWriter};
 use crate::lsp::{InitializationOptions, InitializeParams};
@@ -19,8 +22,8 @@ where
         .await
         .context("connect")?
         .into_split();
-    let mut writer = LspWriter::new(writer, "lspmux");
-    let mut reader = LspReader::new(BufReader::new(reader), "lspmux");
+    let mut writer = LspWriter::new(writer, "lspool");
+    let mut reader = LspReader::new(BufReader::new(reader), "lspool");
 
     writer
         .write_message(
@@ -29,8 +32,8 @@ where
                 method: "initialize".into(),
                 params: serde_json::to_value(InitializeParams {
                     initialization_options: Some(InitializationOptions {
-                        lsp_mux: Some(LspMuxOptions {
-                            version: LspMuxOptions::PROTOCOL_VERSION.into(),
+                        lspool: Some(LspoolOptions {
+                            version: LspoolOptions::PROTOCOL_VERSION.into(),
                             method,
                         }),
                         other_options: serde_json::Map::default(),
@@ -50,12 +53,12 @@ where
             .into(),
         )
         .await
-        .context("send lspmux request")?;
+        .context("send lspool request")?;
 
     match reader
         .read_message()
         .await
-        .context("read lspmux response")?
+        .context("read lspool response")?
         .context("stream ended")?
         .into_response()
         .context("received message was not a response")?
@@ -103,7 +106,7 @@ pub async fn status(config: &Config, json: bool, verbose: bool) -> Result<()> {
                 for key in instance.env.keys() {
                     print!(" {key}");
                 }
-                println!("");
+                println!();
             }
         }
         println!("  last used: {}s ago", instance.idle_for);

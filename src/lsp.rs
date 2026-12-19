@@ -71,7 +71,7 @@ pub struct InitializeParams {
 
     /// User provided initialization options
     ///
-    /// This is where lspmux-proxy should be inserting it's setup. However we
+    /// This is where lspool-proxy should be inserting it's setup. However we
     /// should remove them again before forwarding them to the language server.
     pub initialization_options: Option<InitializationOptions>,
 
@@ -116,7 +116,7 @@ pub struct ClientInfo {
 #[serde(rename_all = "camelCase")]
 pub struct InitializationOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lsp_mux: Option<ext::LspMuxOptions>,
+    pub lspool: Option<ext::LspoolOptions>,
 
     #[serde(flatten)]
     pub other_options: serde_json::Map<String, serde_json::Value>,

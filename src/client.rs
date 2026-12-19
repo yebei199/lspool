@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -11,12 +12,12 @@ use tokio::task;
 use tracing::{debug, error, info, warn, Instrument};
 
 use crate::instance::{self, Instance, InstanceKey, InstanceMap, WorkspaceRoot};
-use crate::lsp::ext::{self, LspMuxOptions, Tag};
+use crate::lsp::ext::{self, LspoolOptions, Tag};
 use crate::lsp::jsonrpc::{
     self, Message, Request, RequestId, ResponseError, ResponseSuccess, Version,
 };
 use crate::lsp::transport::{LspReader, LspWriter};
-use crate::lsp::{self, InitializeParams};
+use crate::lsp::{self, InitializeParams, WorkspaceFolder};
 use crate::socketwrapper::{OwnedReadHalf, OwnedWriteHalf, Stream};
 
 /// Read first client message and dispatch lsp mux commands
@@ -42,23 +43,23 @@ pub async fn process(
     let mut init_params = serde_json::from_value::<InitializeParams>(req.params.clone())
         .context("parse `initialize` request params")?;
 
-    // Remove `lspMux` from `initializationOptions`, it's lspmux extension and
+    // Remove `lspool` from `initializationOptions`, it's lspool extension and
     // we don't want to forward it to the real language server.
     let options = init_params
         .initialization_options
         .as_mut()
         .context("missing `initializationOptions` in `initialize` request")?
-        .lsp_mux
+        .lspool
         .take()
-        .context("missing `lspMux` in `initializationOptions` in `initialize` request")?;
+        .context("missing `lspool` in `initializationOptions` in `initialize` request")?;
     ensure!(
-        options.version == LspMuxOptions::PROTOCOL_VERSION,
+        options.version == LspoolOptions::PROTOCOL_VERSION,
         "unsupported protocol version {:?}, expected {:?}",
         &options.version,
-        LspMuxOptions::PROTOCOL_VERSION,
+        LspoolOptions::PROTOCOL_VERSION,
     );
 
-    debug!(?options, "lspmux initialization");
+    debug!(?options, "lspool initialization");
     match options.method {
         ext::Request::Connect {
             server,
@@ -82,6 +83,18 @@ pub async fn process(
         ext::Request::Sync { cwd } => sync(cwd, instance_map, writer).await,
     }
 }
+
+/// `RequestFailed` error code from the LSP spec
+const REQUEST_FAILED: i64 = -32803;
+
+/// Language server path, arguments, environment and the working directory of
+/// the client shim
+type ServerCommand = (
+    String,
+    Vec<String>,
+    BTreeMap<String, String>,
+    Option<String>,
+);
 
 #[derive(Clone)]
 pub struct Client {
@@ -223,34 +236,32 @@ async fn sync(
 async fn connect(
     client_id: usize,
     instance_map: Arc<Mutex<InstanceMap>>,
-    (server, args, env, cwd): (
-        String,
-        Vec<String>,
-        BTreeMap<String, String>,
-        Option<String>,
-    ),
+    server: ServerCommand,
     req: Request,
     init_params: InitializeParams,
     mut reader: LspReader<BufReader<OwnedReadHalf>>,
     mut writer: LspWriter<OwnedWriteHalf>,
 ) -> Result<()> {
-    // Select the workspace root directory.
-    let workspace_root = select_workspace_root(&init_params, cwd.as_deref())
-        .context("could not get any workspace_root")?;
-    let workspace_root = task::spawn_blocking(move || WorkspaceRoot::from_path(workspace_root))
-        .await
-        .expect("blocking task panicked")
-        .context("get workspace_root metadata")?;
-
-    // Get an language server instance for this client.
-    let key = InstanceKey {
-        server,
-        args,
-        env,
-        workspace_root,
-    };
     let (client, client_rx) = Client::new(client_id);
-    let instance = instance::get_or_spawn(instance_map, key, init_params, client.clone()).await?;
+    let instance = match find_instance(instance_map, server, init_params, client.clone()).await {
+        Ok(instance) => instance,
+        Err(err) => {
+            let res = ResponseError {
+                jsonrpc: Version,
+                error: jsonrpc::Error {
+                    code: REQUEST_FAILED,
+                    message: format!("lspool: {err:#}"),
+                    data: None,
+                },
+                id: req.id,
+            };
+            writer
+                .write_message(&res.into())
+                .await
+                .context("send `initialize` error response")?;
+            return Err(err);
+        }
+    };
 
     // Respond to client's `initialize` request using a response result from
     // the first time this server instance was initialized, it might not be
@@ -288,6 +299,77 @@ async fn connect(
     Ok(())
 }
 
+/// Find or spawn the language server instance for this client
+async fn find_instance(
+    instance_map: Arc<Mutex<InstanceMap>>,
+    (server, args, env, cwd): ServerCommand,
+    mut init_params: InitializeParams,
+    client: Client,
+) -> Result<Arc<Instance>> {
+    if let Some(folders) = &mut init_params.workspace_folders {
+        merge_nested_folders(folders).context("parse initParams.workspaceFolders")?;
+    }
+
+    // Select the workspace root directory.
+    let workspace_root = select_workspace_root(&init_params, cwd.as_deref())
+        .context("could not get any workspace_root")?;
+    let workspace_root = task::spawn_blocking(move || WorkspaceRoot::from_path(workspace_root))
+        .await
+        .expect("blocking task panicked")
+        .context("get workspace_root metadata")?;
+
+    let key = InstanceKey {
+        server,
+        args,
+        env,
+        workspace_root,
+    };
+    instance::get_or_spawn(instance_map, key, init_params, client).await
+}
+
+/// If one of the folders contains all the others, keep only that one.
+///
+/// A client may list subprojects next to the root of the same workspace, this
+/// is still a single-folder workspace and can share an instance with clients
+/// which only send the root.
+fn merge_nested_folders(folders: &mut Vec<WorkspaceFolder>) -> Result<()> {
+    let paths = folders
+        .iter()
+        .map(|folder| lsp::parse_file_uri(&folder.uri))
+        .collect::<Result<Vec<_>>>()?;
+    let outermost = paths
+        .iter()
+        .position(|root| paths.iter().all(|path| Path::new(path).starts_with(root)));
+    if let Some(index) = outermost {
+        *folders = vec![folders.swap_remove(index)];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn merging_nested_folders() {
+    fn merge(paths: &[&str]) -> Vec<String> {
+        let mut folders = paths
+            .iter()
+            .map(|path| WorkspaceFolder {
+                uri: format!("file://{path}"),
+                name: String::new(),
+            })
+            .collect();
+        merge_nested_folders(&mut folders).unwrap();
+        folders.into_iter().map(|folder| folder.uri).collect()
+    }
+    assert_eq!(merge(&["/proj"]), ["file:///proj"]);
+    assert_eq!(
+        merge(&["/proj/web", "/proj", "/proj/a/b"]),
+        ["file:///proj"]
+    );
+    assert_eq!(merge(&["/proj", "/project"]).len(), 2);
+    assert_eq!(merge(&["/a", "/b"]).len(), 2);
+    assert!(merge(&[]).is_empty());
+}
+
 fn select_workspace_root<'a>(
     init_params: &'a InitializeParams,
     proxy_cwd: Option<&'a str>,
@@ -299,16 +381,14 @@ fn select_workspace_root<'a>(
         // request into a few requests for adding workspace folders if the
         // server supports it. Buuut let's just run with supporting single-folder
         // workspaces only at first, it's probably the most common use-case anyway.
-        warn!("initialize request with multiple workspace folders isn't supported");
         debug!(?workspace_folders);
+        bail!("initialize request with multiple separate workspace folders isn't supported");
     }
 
     if workspace_folders.len() == 1 {
         return lsp::parse_file_uri(&workspace_folders[0].uri)
             .context("parse initParams.workspaceFolders[0].uri");
     }
-
-    assert!(workspace_folders.is_empty());
 
     // Using the deprecated LSP fields `rootPath` or `rootUri` as fallback
     if let Some(root_uri) = &init_params.root_uri {

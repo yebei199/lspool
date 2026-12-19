@@ -4,7 +4,7 @@ use anyhow::{bail, Context as _, Result};
 use tokio::io::{self, BufStream};
 
 use crate::config::Config;
-use crate::lsp::ext::{LspMuxOptions, Request};
+use crate::lsp::ext::{LspoolOptions, Request};
 use crate::lsp::jsonrpc::Message;
 use crate::lsp::transport::{LspReader, LspWriter};
 use crate::lsp::{InitializationOptions, InitializeParams};
@@ -28,15 +28,15 @@ pub async fn run(config: &Config, server: String, args: Vec<String>) -> Result<(
 
     let env = std::env::vars()
         .filter(|(key, _val)| {
-            // Must match at least one positive filter (by default a "*" is included)
+            // Must match at least one positive filter
             positive_filters
                 .iter()
-                .any(|filter| filter.pattern.matches(&key))
+                .any(|filter| filter.pattern.matches(key))
                 &&
             // Cannot match any negative filters
             !negative_filters
                 .iter()
-                .any(|filter| filter.pattern.matches(&key))
+                .any(|filter| filter.pattern.matches(key))
         })
         .collect();
 
@@ -58,9 +58,9 @@ pub async fn run(config: &Config, server: String, args: Vec<String>) -> Result<(
     params
         .initialization_options
         .get_or_insert_with(InitializationOptions::default)
-        .lsp_mux
-        .get_or_insert_with(|| LspMuxOptions {
-            version: LspMuxOptions::PROTOCOL_VERSION.to_owned(),
+        .lspool
+        .get_or_insert_with(|| LspoolOptions {
+            version: LspoolOptions::PROTOCOL_VERSION.to_owned(),
             method: Request::Connect {
                 server,
                 args,
@@ -71,7 +71,7 @@ pub async fn run(config: &Config, server: String, args: Vec<String>) -> Result<(
     req.params = serde_json::to_value(params).expect("BUG: invalid data");
 
     // Forward the modified `initialize` request.
-    let mut writer = LspWriter::new(&mut stream, "lspmux");
+    let mut writer = LspWriter::new(&mut stream, "lspool");
     writer
         .write_message(&req.into())
         .await

@@ -3,7 +3,7 @@
 <plist version="1.0">
   <dict>
     <key>Label</key>
-    <string>org.codeberg.p2502.lspmux</string>
+    <string>com.github.yebei199.lspool</string>
     <key>ProgramArguments</key>
     <array>
       <string>[PATH_TO_BIN]</string>
@@ -17,7 +17,7 @@
     <key>StandardOutPath</key>
     <string>/tmp/lpsmux.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/lspmux.log</string>
+    <string>/tmp/lspool.log</string>
     <key>KeepAlive</key>
     <true />
     <key>RunAtLoad</key>

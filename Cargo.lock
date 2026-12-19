@@ -204,8 +204,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "lspmux"
-version = "0.3.0"
+name = "lspool"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",

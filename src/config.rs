@@ -38,10 +38,8 @@ mod default {
     }
 
     pub fn pass_environment() -> Vec<Filter> {
-        vec![Filter {
-            negative: false,
-            pattern: Pattern::new("*").unwrap(),
-        }]
+        // Clients only share an instance when these variables are equal.
+        Vec::new()
     }
 }
 
@@ -97,7 +95,7 @@ mod de {
                 let negative = pat.starts_with("!");
                 let pat = pat.strip_prefix("!").unwrap_or(&pat);
 
-                match Pattern::new(&pat) {
+                match Pattern::new(pat) {
                     Ok(pattern) => Ok(Filter { negative, pattern }),
                     Err(PatternError { pos, msg }) => Err(Error::custom(format!(
                         "invalid pattern `{pat}` near {pos}: {msg}"

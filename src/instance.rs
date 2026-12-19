@@ -17,12 +17,14 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::{select, task};
-use tracing::{debug, error, field, info, instrument, trace, warn, Instrument};
+use tracing::{debug, error, field, info, instrument, warn, Instrument};
 
 use crate::client::Client;
 use crate::config::Config;
 use crate::lsp::ext::Tag;
-use crate::lsp::jsonrpc::{Message, Notification, Request, RequestId, ResponseSuccess, Version};
+use crate::lsp::jsonrpc::{
+    Message, Notification, Request, RequestId, ResponseError, ResponseSuccess, Version,
+};
 use crate::lsp::transport::{LspReader, LspWriter};
 use crate::lsp::{self, ext};
 
@@ -125,6 +127,9 @@ pub struct Instance {
     /// Dynamic capabilities registered by the server
     dynamic_capabilities: Mutex<HashMap<String, lsp::Registration>>,
 
+    /// Last `experimental/serverStatus` notification sent by the server
+    server_status: Mutex<Option<Notification>>,
+
     /// Wakes up `wait_task` and asks it to send SIGKILL to the instance.
     close: Notify,
 
@@ -195,7 +200,8 @@ impl Instance {
 
     /// Add client to the instance so it can receive traffic from it
     ///
-    /// It replays all registered dynamic capabilities to it.
+    /// It replays all registered dynamic capabilities and the last known server
+    /// status to it.
     pub async fn add_client(&self, client: Client) {
         // NOTE: this method holds both `clients` and `dynamic_capabilities`
         // locks across a `send_message` await. This is acceptable because the
@@ -224,6 +230,13 @@ impl Instance {
             };
             debug!(?req, "replaying server request");
             let _ = client.send_message(req.into()).await;
+        }
+
+        // The server only announces changes of its status. A client joining an
+        // instance that's already done loading would never learn it's ready.
+        if let Some(status) = self.server_status.lock().await.clone() {
+            debug!(?status, "replaying server status");
+            let _ = client.send_message(status.into()).await;
         }
 
         let client = ClientData {
@@ -638,7 +651,7 @@ async fn spawn(
 
     // Some LSP servers monitor client PIDs and exit if none remain (as
     // documented in the LSP spec). We need to replace the client PID in the
-    // initialization request with lspmux server PID to prevent the server from
+    // initialization request with lspool server PID to prevent the server from
     // exitting when the original client exits.
     init_req_params.process_id = Some(std::process::id() as u64);
 
@@ -664,6 +677,7 @@ async fn spawn(
         server: message_writer,
         clients: Mutex::new(clients),
         dynamic_capabilities: Mutex::default(),
+        server_status: Mutex::default(),
         close: Notify::new(),
         last_used: AtomicI64::new(elapsed_seconds()),
     });
@@ -682,7 +696,7 @@ async fn initialize_handshake(
     reader: &mut LspReader<BufReader<ChildStdout>>,
     writer: &mut LspWriter<ChildStdin>,
 ) -> Result<lsp::InitializeResult> {
-    let request_id = "lspmux:initialize_request";
+    let request_id = "lspool:initialize_request";
 
     // Use the first client's `InitializeParams` to initialize server. We assume
     // all subsequent clients configuration will be somewhat compatible with
@@ -713,7 +727,7 @@ async fn initialize_handshake(
     // we hold the `InstanceMap` lock _the whole time_ this loop is waiting,
     // the lock held in `instance::get_or_spawn` -> `instance::spawn` ->
     // `instance::initialize_handshake` which blocks _any_ connection to the
-    // lspmux client, as all the functions called from `client::process` sooner
+    // lspool client, as all the functions called from `client::process` sooner
     // or later need to lock the `InstanceMap` as well.
     let res = loop {
         match reader
@@ -815,7 +829,7 @@ async fn wait_task(
 
                 // Disconnect all current clients
                 //
-                // We'll rely on the editor client to restart the lspmux client,
+                // We'll rely on the editor client to restart the lspool client,
                 // start a new connection and we'll spawn another instance like
                 // we'd with any other new client.
                 instance.clients.lock().await.clear();
@@ -845,177 +859,125 @@ async fn wait_task(
 /// Read messages from server stdout and send them to corresponding client channels
 async fn stdout_task(instance: Arc<Instance>, mut reader: LspReader<BufReader<ChildStdout>>) {
     loop {
-        let message = match reader.read_message().await {
-            Ok(Some(message)) => message,
+        match reader.read_message().await {
+            Ok(Some(message)) => instance.handle_server_message(message).await,
             Ok(None) => {
                 debug!("stdout closed");
                 break;
             }
-            Err(err) => {
-                error!(?err, "reading message");
-                continue;
-            }
-        };
+            Err(err) => error!(?err, "reading message"),
+        }
+    }
+}
 
-        // Each match arm holds a lock for as little as possible (this is
-        // encapsulated within `get_client`, etc). The lock protocol prevents a
-        // slow client from holding the lock and blocking all other clients and
-        // lock-dependent operations.
+/// Routing of messages coming from the language server
+///
+/// Locks are held for as little as possible (this is encapsulated within
+/// `get_client`, etc). This prevents a slow client from holding the lock and
+/// blocking all other clients and lock-dependent operations.
+impl Instance {
+    async fn handle_server_message(&self, message: Message) {
         match message {
-            Message::ResponseSuccess(mut res) => {
-                // Forward successful response to the right client based on the
-                // Request ID tag.
-                match res.id.untag() {
-                    (Some(Tag::ClientId(client_id)), id) => {
-                        res.id = id;
-                        if let Some(client) = instance.get_client(client_id).await {
-                            let _ = client.send_message(res.into()).await;
-                        } else {
-                            debug!(?client_id, "no matching client");
-                        }
-                    }
-                    (Some(Tag::Drop), _) => {
-                        // Drop the message
-                    }
-                    _ => {
-                        warn!(?res, "ignoring improperly tagged server response")
-                    }
-                }
-            }
-
-            Message::ResponseError(mut res) => {
-                // Forward the error response to the right client based on the
-                // Request ID tag.
-                match res.id.untag() {
-                    (Some(Tag::ClientId(client_id)), id) => {
-                        warn!(?res, "server responded with error");
-                        res.id = id;
-                        if let Some(client) = instance.get_client(client_id).await {
-                            let _ = client.send_message(res.into()).await;
-                        } else {
-                            debug!(?client_id, "no matching client");
-                        }
-                    }
-                    (Some(Tag::Drop), _) => {
-                        // Drop the message
-                    }
-                    _ => {
-                        warn!(?res, "ignoring improperly tagged server response")
-                    }
-                }
-            }
-
-            Message::Request(mut req)
-                if [
-                    "window/workDoneProgress/create",
-                    "workspace/codeLens/refresh",
-                    "workspace/semanticTokens/refresh",
-                    "workspace/inlayHint/refresh",
-                    "workspace/inlineValue/refresh",
-                    "workspace/diagnostic/refresh",
-                ]
-                .contains(&req.method.as_str()) =>
-            {
-                // All these server requests have null responses and we need
-                // to inform all clients. We can forward the request to all
-                // clients, send a fake successful response and ignore the real
-                // client responses.
-                trace!(?req, "server request {}", req.method.as_str());
-
-                let id = req.id;
-                req.id = id.tag(Tag::Drop);
-
-                for client in instance.clients().await {
-                    let _ = client.send_message(req.clone().into()).await;
-                }
-
-                let _ = instance
-                    .send_message(ResponseSuccess::null(id).into())
+            Message::ResponseSuccess(res) => {
+                let id = res.id.clone();
+                self.forward_response(&id, |id| ResponseSuccess { id, ..res }.into())
                     .await;
             }
-
-            Message::Request(mut req) if req.method == "workspace/configuration" => {
-                // Response to `workspace/configuration` should be the same from
-                // any client. So we'll just pick the first and let it answer.
-                debug!(?req, "server request workspace/configuration");
-
-                req.id = req.id.tag(Tag::Forward);
-
-                if let Some(client) = instance.one_client().await {
-                    let _ = client.send_message(req.into()).await;
-                } else {
-                    // If there is no client connected at this moment we'll
-                    // ignore the request.
-                }
-            }
-
-            Message::Request(mut req) if req.method == "client/registerCapability" => {
-                // These need to be forwarded to every client so they're aware
-                // of the capability. The response doesn't contain anything
-                // important so we can safely ignore the real answers and send a
-                // fake one to the server.
-                debug!(?req, "server request client/registerCapability");
-
-                let id = req.id;
-                req.id = id.tag(Tag::Drop);
-
-                // Cache before broadcasting so that a client connecting
-                // between the cache update and the broadcast will see
-                // the capability via add_client's replay. The worst case
-                // is a duplicate registerCapability, which is benign.
-                if let Err(err) = instance.register_capabilities(req.params.clone()).await {
-                    warn!(?err, "error registering capabilities");
-                }
-
-                for client in instance.clients().await {
-                    let _ = client.send_message(req.clone().into()).await;
-                }
-
-                let _ = instance
-                    .send_message(ResponseSuccess::null(id).into())
+            Message::ResponseError(res) => {
+                warn!(?res, "server responded with error");
+                let id = res.id.clone();
+                self.forward_response(&id, |id| ResponseError { id, ..res }.into())
                     .await;
             }
-
-            Message::Request(mut req) if req.method == "client/unregisterCapability" => {
-                // These need to be forwarded to every client so they're aware
-                // of the capability not being available anymore. The response
-                // doesn't contain anything important so we can safely ignore
-                // the real answers and send a fake one to the server.
-                debug!(?req, "server request client/unregisterCapability");
-
-                let id = req.id;
-                req.id = id.tag(Tag::Drop);
-
-                // Uncache before broadcasting so that a client connecting
-                // between the cache update and the broadcast won't receive
-                // the stale capability via add_client's replay.
-                if let Err(err) = instance.unregister_capabilities(req.params.clone()).await {
-                    warn!(?err, "error unregistering capabilities");
-                }
-
-                for client in instance.clients().await {
-                    let _ = client.send_message(req.clone().into()).await;
-                }
-
-                let _ = instance
-                    .send_message(ResponseSuccess::null(id).into())
-                    .await;
-            }
-
-            Message::Request(req) => {
-                // Unimplemented server -> client requests I've found in the LSP Spec.
-                // TODO workspace/workspaceFolders request
-                // TODO workspace/applyEdit request
-                debug!(message = ?req, "ignoring unknown server request");
-            }
-
+            Message::Request(req) => self.handle_server_request(req).await,
             Message::Notification(notif) => {
-                // Server notifications don't expect a response. We can forward
-                // them to all clients.
-                for client in instance.clients().await {
-                    let _ = client.send_message(notif.clone().into()).await;
+                // rust-analyzer extension, see `add_client`. Store it before
+                // broadcasting so that a client joining right now gets it one
+                // way or the other.
+                if notif.method == "experimental/serverStatus" {
+                    *self.server_status.lock().await = Some(notif.clone());
                 }
+                self.broadcast(notif.into()).await;
             }
         }
+    }
+
+    async fn handle_server_request(&self, mut req: Request) {
+        debug!(?req, "server request {}", req.method);
+        match req.method.as_str() {
+            "window/workDoneProgress/create"
+            | "workspace/codeLens/refresh"
+            | "workspace/semanticTokens/refresh"
+            | "workspace/inlayHint/refresh"
+            | "workspace/inlineValue/refresh"
+            | "workspace/diagnostic/refresh" => self.broadcast_request(req).await,
+
+            // Update the cache before broadcasting capability changes so that a
+            // client connecting in between sees the current state via
+            // `add_client`'s replay. The worst case is a duplicate registration,
+            // which is benign.
+            "client/registerCapability" => {
+                if let Err(err) = self.register_capabilities(req.params.clone()).await {
+                    warn!(?err, "error registering capabilities");
+                }
+                self.broadcast_request(req).await;
+            }
+            "client/unregisterCapability" => {
+                if let Err(err) = self.unregister_capabilities(req.params.clone()).await {
+                    warn!(?err, "error unregistering capabilities");
+                }
+                self.broadcast_request(req).await;
+            }
+
+            // The response should be the same from any client. So we'll just
+            // pick the first and let it answer. If there is no client connected
+            // at this moment we'll ignore the request.
+            "workspace/configuration" => {
+                req.id = req.id.tag(Tag::Forward);
+                if let Some(client) = self.one_client().await {
+                    let _ = client.send_message(req.into()).await;
+                }
+            }
+
+            // Unimplemented server -> client requests I've found in the LSP Spec.
+            // TODO workspace/workspaceFolders request
+            // TODO workspace/applyEdit request
+            _ => debug!("ignoring unknown server request"),
+        }
+    }
+
+    /// Forward a server response to the client which sent the request, based on
+    /// the request ID tag
+    async fn forward_response(&self, id: &RequestId, with_id: impl FnOnce(RequestId) -> Message) {
+        match id.untag() {
+            (Some(Tag::ClientId(client_id)), id) => {
+                if let Some(client) = self.get_client(client_id).await {
+                    let _ = client.send_message(with_id(id)).await;
+                } else {
+                    debug!(?client_id, "no matching client");
+                }
+            }
+            (Some(Tag::Drop), _) => {
+                // Drop the message
+            }
+            _ => warn!(?id, "ignoring improperly tagged server response"),
+        }
+    }
+
+    async fn broadcast(&self, message: Message) {
+        for client in self.clients().await {
+            let _ = client.send_message(message.clone()).await;
+        }
+    }
+
+    /// Forward a request without a meaningful response to all clients
+    ///
+    /// The server gets a fake successful response and the real client responses
+    /// are ignored.
+    async fn broadcast_request(&self, mut req: Request) {
+        let id = req.id;
+        req.id = id.tag(Tag::Drop);
+        self.broadcast(req.into()).await;
+        let _ = self.send_message(ResponseSuccess::null(id).into()).await;
     }
 }

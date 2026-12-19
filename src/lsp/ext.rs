@@ -1,4 +1,4 @@
-//! lspmux specific protocol extensions
+//! lspool specific protocol extensions
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -86,11 +86,11 @@ impl RequestId {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct LspMuxOptions {
+pub struct LspoolOptions {
     /// Version number of the protocol
     ///
     /// Version is for now naively checked for equality with
-    /// [`PROTOCOL_VERSION`](LspMuxOptions::PROTOCOL_VERSION), the server will
+    /// [`PROTOCOL_VERSION`](LspoolOptions::PROTOCOL_VERSION), the server will
     /// refuse connections to mismatched clients.
     pub version: String,
 
@@ -99,10 +99,10 @@ pub struct LspMuxOptions {
 }
 
 impl_json_debug! {
-    LspMuxOptions,
+    LspoolOptions,
 }
 
-impl LspMuxOptions {
+impl LspoolOptions {
     /// Protocol version
     ///
     /// This doesn't match the crate version, it starts at `"1"` and will only
@@ -198,12 +198,6 @@ pub struct Client {
     pub files: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct StopResponse {
-    pub instance: Instance,
-}
-
 #[cfg(test)]
 mod tests {
     use serde::de::DeserializeOwned;
@@ -222,9 +216,9 @@ mod tests {
     }
 
     #[test]
-    fn lsp_mux_only() {
+    fn lspool_only() {
         test::<InitializationOptions>(json!({
-            "lspMux": {
+            "lspool": {
                 "version": "1",
                 "method": "connect",
                 "server": "some-language-server",
@@ -235,17 +229,17 @@ mod tests {
     }
 
     #[test]
-    fn lsp_mux_and_other_stuff() {
+    fn lspool_and_other_stuff() {
         test::<InitializationOptions>(json!({
-            "lspMux": {
+            "lspool": {
                 "version": "1",
                 "method": "connect",
                 "server": "some-language-server",
                 "args": ["a", "b", "c"],
             },
-            "lsp_mux": "not the right key",
-            "lspmux": "also not it",
-            "lsp mux": "wrong one",
+            "lsPool": "not the right key",
+            "LSPOOL": "also not it",
+            "lsp pool": "wrong one",
             "a": 1,
             "b": null,
             "c": {},
@@ -257,7 +251,7 @@ mod tests {
     #[should_panic = "missing field `version`"]
     fn missing_version() {
         test::<InitializationOptions>(json!({
-            "lspMux": {
+            "lspool": {
                 "method": "connect",
                 "server": "some-language-server",
                 "args": ["a", "b", "c"],
@@ -269,7 +263,7 @@ mod tests {
     #[should_panic = "missing field `method`"]
     fn missing_method() {
         test::<InitializationOptions>(json!({
-            "lspMux": {
+            "lspool": {
                 "version": "1",
                 "server": "some-language-server",
                 "args": ["a", "b", "c"],
@@ -281,7 +275,7 @@ mod tests {
     #[should_panic = "missing field `server`"]
     fn missing_server() {
         test::<InitializationOptions>(json!({
-            "lspMux": {
+            "lspool": {
                 "version": "1",
                 "method": "connect",
                 "args": ["a", "b", "c"],

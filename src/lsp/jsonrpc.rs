@@ -73,13 +73,6 @@ pub struct Error {
     pub data: Option<serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(untagged)]
-pub enum Params {
-    ByPosition(Vec<serde_json::Value>),
-    ByName(serde_json::Map<String, serde_json::Value>),
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum RequestId {
@@ -182,7 +175,7 @@ impl fmt::Display for NotResponseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_fmt(format_args!(
             "expected Response* Message found {msg:?}",
-            msg = &self.0,
+            msg = self.0,
         ))
     }
 }
