@@ -69,14 +69,15 @@ and stops it once it has had no clients for `instance_timeout`. Request IDs are
 rewritten so that each response reaches the client that asked.
 
 A client joining a server that is already running gets what it missed: the
-registered capabilities and the last `experimental/serverStatus`, which is how
-rust-analyzer says it has finished loading.
+registered capabilities, the last `experimental/serverStatus`, which is how
+rust-analyzer says it has finished loading, and the progress that is running or
+ended last, which is how others do.
 
 Limits:
 
 - The settings of the client that came first apply to everyone.
-- Requests from the server to clients, such as creating a progress bar, are
-  dropped.
+- Requests from the server which need a client to act, such as applying an edit,
+  are dropped.
 - One workspace root per server. Subfolders listed next to their root are fine,
   separate roots are answered with an error.
 - When two clients edit the same file without saving, the server can lose track

@@ -104,7 +104,8 @@ pub struct Client {
 
 impl Client {
     fn new(id: usize) -> (Client, mpsc::Receiver<Message>) {
-        let (sender, receiver) = mpsc::channel(16);
+        // Has to hold everything `Instance::add_client` replays.
+        let (sender, receiver) = mpsc::channel(64);
         (Client { id, sender }, receiver)
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "lspool"
-version = "0.4.0"
+version = "0.4.1"
 description = "share one language server instance between multiple LSP clients to save resources"
 repository = "https://github.com/yebei199/lspool"
 license = "EUPL-1.2"

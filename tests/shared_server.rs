@@ -181,6 +181,8 @@ async fn second_client_joins_the_running_server_and_catches_up() {
                 json!({ "unregisterations": [registration("gone")] }),
             ),
             request("p", "window/workDoneProgress/create", json!({ "token": 1 })),
+            json!({ "jsonrpc": "2.0", "method": "$/progress", "params": { "token": 1, "value": { "kind": "begin", "title": "Indexing" } } }),
+            json!({ "jsonrpc": "2.0", "method": "$/progress", "params": { "token": 1, "value": { "kind": "end" } } }),
             request("c", "workspace/configuration", json!({ "items": [] })),
             request("x", "workspace/applyEdit", json!({})),
             json!({ "jsonrpc": "2.0", "method": "experimental/serverStatus", "params": { "quiescent": true } }),
@@ -213,6 +215,8 @@ async fn second_client_joins_the_running_server_and_catches_up() {
             "client/registerCapability",
             "client/unregisterCapability",
             "window/workDoneProgress/create",
+            "$/progress",
+            "$/progress",
             "workspace/configuration",
             "experimental/serverStatus",
             "7",
@@ -222,7 +226,7 @@ async fn second_client_joins_the_running_server_and_catches_up() {
     );
     // The client's own answer reaches the server under the original ID.
     first
-        .send(&json!({ "jsonrpc": "2.0", "id": got[3]["id"], "result": ["my settings"] }))
+        .send(&json!({ "jsonrpc": "2.0", "id": got[5]["id"], "result": ["my settings"] }))
         .await;
     fixture.heard("my settings").await;
 
@@ -235,6 +239,12 @@ async fn second_client_joins_the_running_server_and_catches_up() {
     let status = second.receive().await;
     assert_eq!(status["method"], "experimental/serverStatus");
     assert_eq!(status["params"]["quiescent"], true);
+    let created = second.receive().await;
+    assert_eq!(created["method"], "window/workDoneProgress/create");
+    for kind in ["begin", "end"] {
+        let progress = second.receive().await;
+        assert_eq!(progress["params"]["value"]["kind"], kind);
+    }
     assert_eq!(spawned(&fixture.path("project")), 1);
 }
 

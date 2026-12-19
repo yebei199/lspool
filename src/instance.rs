@@ -27,6 +27,7 @@ use crate::lsp::jsonrpc::{
 };
 use crate::lsp::transport::{LspReader, LspWriter};
 use crate::lsp::{self, ext};
+use crate::progress::ProgressLog;
 
 /// Specifies server configuration
 ///
@@ -130,6 +131,9 @@ pub struct Instance {
     /// Last `experimental/serverStatus` notification sent by the server
     server_status: Mutex<Option<Notification>>,
 
+    /// Progress reported by the server
+    progress: Mutex<ProgressLog>,
+
     /// Wakes up `wait_task` and asks it to send SIGKILL to the instance.
     close: Notify,
 
@@ -200,8 +204,8 @@ impl Instance {
 
     /// Add client to the instance so it can receive traffic from it
     ///
-    /// It replays all registered dynamic capabilities and the last known server
-    /// status to it.
+    /// It replays all registered dynamic capabilities, the last known server
+    /// status and the progress to it.
     pub async fn add_client(&self, client: Client) {
         // NOTE: this method holds both `clients` and `dynamic_capabilities`
         // locks across a `send_message` await. This is acceptable because the
@@ -237,6 +241,15 @@ impl Instance {
         if let Some(status) = self.server_status.lock().await.clone() {
             debug!(?status, "replaying server status");
             let _ = client.send_message(status.into()).await;
+        }
+
+        for message in self.progress.lock().await.replay() {
+            debug!(?message, "replaying progress");
+            let mut message = message.clone();
+            if let Message::Request(req) = &mut message {
+                req.id = req.id.tag(Tag::Drop);
+            }
+            let _ = client.send_message(message).await;
         }
 
         let client = ClientData {
@@ -678,6 +691,7 @@ async fn spawn(
         clients: Mutex::new(clients),
         dynamic_capabilities: Mutex::default(),
         server_status: Mutex::default(),
+        progress: Mutex::default(),
         close: Notify::new(),
         last_used: AtomicI64::new(elapsed_seconds()),
     });
@@ -891,11 +905,16 @@ impl Instance {
             }
             Message::Request(req) => self.handle_server_request(req).await,
             Message::Notification(notif) => {
-                // rust-analyzer extension, see `add_client`. Store it before
-                // broadcasting so that a client joining right now gets it one
-                // way or the other.
-                if notif.method == "experimental/serverStatus" {
-                    *self.server_status.lock().await = Some(notif.clone());
+                // State replayed by `add_client`. Store it before broadcasting
+                // so that a client joining right now gets it one way or the
+                // other.
+                match notif.method.as_str() {
+                    // rust-analyzer extension
+                    "experimental/serverStatus" => {
+                        *self.server_status.lock().await = Some(notif.clone());
+                    }
+                    "$/progress" => self.progress.lock().await.progressed(&notif),
+                    _ => {}
                 }
                 self.broadcast(notif.into()).await;
             }
@@ -905,8 +924,12 @@ impl Instance {
     async fn handle_server_request(&self, mut req: Request) {
         debug!(?req, "server request {}", req.method);
         match req.method.as_str() {
-            "window/workDoneProgress/create"
-            | "workspace/codeLens/refresh"
+            "window/workDoneProgress/create" => {
+                self.progress.lock().await.created(&req);
+                self.broadcast_request(req).await;
+            }
+
+            "workspace/codeLens/refresh"
             | "workspace/semanticTokens/refresh"
             | "workspace/inlayHint/refresh"
             | "workspace/inlineValue/refresh"
